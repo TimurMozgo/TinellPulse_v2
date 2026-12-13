@@ -43,7 +43,7 @@ export class Game extends DurableObject{
     const now=Date.now(),last=this.ctx.storage.kv.get('marketAt')||0;
     if(now-last<950)return;
     try{
-      const r=await fetch('https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=120');
+      const r=await fetch('https://api-gcp.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=120');
       if(!r.ok)throw Error('Binance unavailable');const rows=await r.json();
       this.tx(()=>{for(const row of rows){const time=Number(row[0]),price=Math.round(Number(row[4])*100),end=Number(row[6]);if(Number.isSafeInteger(time)&&Number.isSafeInteger(price)&&price>0&&end<now-100&&time>now-180000)this.run('INSERT OR REPLACE INTO quotes VALUES(?,?)',time,price)}this.run('DELETE FROM quotes WHERE time<?',now-180000)});
       this.ctx.storage.kv.put('marketAt',now);
@@ -86,7 +86,7 @@ export class Game extends DurableObject{
     catch(e){this.run('DELETE FROM orders WHERE id=? AND charge IS NULL',id);throw e}
   }
   match(p,uid){const o=this.get('SELECT * FROM orders WHERE id=?',p.invoice_payload);if(!o||o.uid!==uid||p.currency!=='XTR'||p.total_amount!==o.stars)throw Error('Параметры платежа не совпали.');return o}
-  async update(u){const q=u.pre_checkout_query;if(q){let ok=true;try{this.tx(()=>{const o=this.match(q,q.from.id);if(o.charge||Date.now()-o.created>3600000||(o.checkout&&o.checkout!==q.id))throw Error();this.run('UPDATE orders SET checkout=? WHERE id=?',q.id,o.id)})}catch{ok=false}await telegram(this.env,'answerPreCheckoutQuery',{pre_checkout_query_id:q.id,ok,...(!ok?{error_message:'Счёт недействителен. Создай новый счёт в игре.'}:{})});return}
+  async update(u){const q=u.pre_checkout_query;if(q){let ok=true;try{this.tx(()=>{if(this.env.PURCHASES_ENABLED!=='1'||!this.env.PAY_SUPPORT)throw Error();const o=this.match(q,q.from.id);if(o.charge||Date.now()-o.created>3600000||(o.checkout&&o.checkout!==q.id))throw Error();this.run('UPDATE orders SET checkout=? WHERE id=?',q.id,o.id)})}catch{ok=false}await telegram(this.env,'answerPreCheckoutQuery',{pre_checkout_query_id:q.id,ok,...(!ok?{error_message:'Счёт недействителен. Создай новый счёт в игре.'}:{})});return}
     const m=u.message,p=m?.successful_payment;if(p)this.tx(()=>{const o=this.match(p,m.from.id),charge=p.telegram_payment_charge_id;if(!charge)throw Error('Нет идентификатора платежа.');if(o.charge){if(o.charge!==charge)throw Error('Повторный платёж.');return}this.run('UPDATE orders SET charge=? WHERE id=?',charge,o.id);this.credit(o.uid,o.coins,'stars','stars:'+charge)});
     if(m?.text&&/^\/(paysupport|support|terms)(?:@\w+)?(?:\s|$)/.test(m.text)){
       const reply=m.text.startsWith('/terms')?terms:`Вопросы по покупкам Tinerex: ${this.env.PAY_SUPPORT||'контакт поддержки появится перед запуском покупок'}. Telegram не рассматривает обращения по платежам этого бота.`;
