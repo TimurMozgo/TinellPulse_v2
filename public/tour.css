@@ -1,4 +1,15 @@
 #tourShield{position:fixed;inset:0;z-index:9997;background:transparent}
+#tourShield.welcome{background:rgba(7,2,19,.77);backdrop-filter:blur(9px)}
+#tourWelcome{position:fixed;z-index:9999;left:50%;top:50%;width:min(calc(100vw - 32px),480px);padding:29px 24px 24px;transform:translate(-50%,-50%);border:1px solid #d7a2ff9c;border-radius:29px;background:radial-gradient(circle at 83% 5%,#a651e47a,transparent 45%),linear-gradient(145deg,#5b2478,#321346 65%,#21102f);box-shadow:0 24px 75px #05010ccd,inset 0 1px 0 #ffffff66;color:white;text-align:center;opacity:0;transition:opacity .23s ease}
+#tourWelcome[hidden]{display:none}
+#tourWelcome .welcomeEyebrow{display:block;margin-bottom:16px;color:#f1c8ff;font-size:11px;font-weight:900;letter-spacing:.1em}
+#tourWelcome h2{margin:0 0 15px;color:white;font-size:clamp(29px,8vw,39px);line-height:1.08;letter-spacing:-.04em}
+#tourWelcome h2 span{color:#c77aff}
+#tourWelcome p{margin:0 0 23px;color:#f0dfff;font-size:15px;line-height:1.55}
+#tourWelcome .welcomeActions{display:grid;gap:10px}
+#tourWelcome button{min-height:51px;border-radius:16px;font-size:15px;font-weight:850;color:white}
+#tourWelcome #welcomeStart{border:1px solid #e3a0ff;background:linear-gradient(110deg,#bb41ef,#7c33dc);box-shadow:0 8px 22px #8a2ccb66}
+#tourWelcome #welcomeSkip{border:1px solid #ffffff50;background:#ffffff15}
 #tourFocus{position:fixed;z-index:9998;pointer-events:none;border:3px solid #d9a3ff;border-radius:24px;box-shadow:0 0 0 200vmax rgba(8,3,24,.76),0 0 28px #b64cffaa,inset 0 0 18px #b64cff44;transition:top .32s ease,left .32s ease,width .32s ease,height .32s ease,opacity .22s ease;opacity:0}
 #tourCard{position:fixed;z-index:9999;left:50%;bottom:max(18px,env(safe-area-inset-bottom));width:min(calc(100vw - 28px),470px);padding:20px 20px 18px;transform:translateX(-50%);border:1px solid #d4a4ff99;border-radius:25px;background:linear-gradient(145deg,#54216f,#301447 60%,#211033);box-shadow:0 20px 65px #07020bc9,inset 0 1px 0 #ffffff45;color:white;transition:opacity .22s ease,transform .22s ease;opacity:0}
 #tourCard h2{margin:0 0 10px;font-size:23px;line-height:1.15;color:white}
@@ -11,4 +22,4 @@
 #tourCard #tourConfirm[hidden]{display:none}
 #tourCard #tourConfirm p{min-height:0;margin-bottom:10px}
 #tourCard #tourConfirm button{font-size:13px}
-@media(prefers-reduced-motion:reduce){#tourFocus,#tourCard{transition:none}}
+@media(prefers-reduced-motion:reduce){#tourFocus,#tourCard,#tourWelcome{transition:none}}
