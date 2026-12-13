@@ -7,9 +7,9 @@ async function auth(raw,token){
   if(!token||typeof raw!=='string'||raw.length>12000)throw Error('Открой игру через Telegram-бота.');
   const p=new URLSearchParams(raw),keys=[...p.keys()],hash=p.get('hash');
   if(!hash||!/^[0-9a-f]{64}$/i.test(hash)||new Set(keys).size!==keys.length)throw Error('Неверная подпись Telegram.');
-  p.delete('hash');p.delete('signature');
+  p.delete('hash');
   const secret=await hmac('WebAppData',token);
-  const actual=await hmac(secret,[...p].sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>k+'='+v).join('\n'));
+  const actual=await hmac(secret,[...p].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+'='+v).join('\n'));
   const expected=Uint8Array.from(hash.match(/../g),x=>parseInt(x,16));let difference=0;for(let i=0;i<32;i++)difference|=actual[i]^expected[i];
   if(difference)throw Error('Неверная подпись Telegram.');
   const age=Date.now()/1000-Number(p.get('auth_date'));if(!Number.isFinite(age)||age < -30||age>3600)throw Error('Сессия истекла. Открой игру заново.');
