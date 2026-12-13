@@ -682,7 +682,13 @@ async function syncServer(){
   if(serverSyncBusy)return;
   serverSyncBusy=true;
   try{applyServer(await api('state'));el('notice').textContent=''}catch(e){serverReady=false;serverFresh=false;el('notice').textContent=e.message;render()}
-  finally{serverSyncBusy=false;setTimeout(syncServer,1500)}
+  finally{
+    serverSyncBusy=false;
+    const serverNow=serverData?.now+Date.now()-serverData?.receivedLocal;
+    const until=serverReady&&Number.isFinite(serverNow)?s.end-serverNow:0;
+    const delay=document.hidden?30000:until>0?Math.min(8000,Math.max(1200,until+1200)):8000;
+    setTimeout(syncServer,delay);
+  }
 }
 let placing=false;
 async function placeOnline(side){
@@ -750,5 +756,5 @@ renderSoundSetting();
 showBetOutcome(false);render();loadChartHistory();streamChart();
 setInterval(()=>{advance();render()},500);
 if(online){tg?.ready();tg?.expand();syncServer()}else renderBonusTimer();
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)render()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(online)syncServer();render()}});
 </script><script src="tour.js"></script></html>
