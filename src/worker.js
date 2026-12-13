@@ -88,7 +88,10 @@ export class Game extends DurableObject{
   match(p,uid){const o=this.get('SELECT * FROM orders WHERE id=?',p.invoice_payload);if(!o||o.uid!==uid||p.currency!=='XTR'||p.total_amount!==o.stars)throw Error('Параметры платежа не совпали.');return o}
   async update(u){const q=u.pre_checkout_query;if(q){let ok=true;try{this.tx(()=>{const o=this.match(q,q.from.id);if(o.charge||Date.now()-o.created>3600000||(o.checkout&&o.checkout!==q.id))throw Error();this.run('UPDATE orders SET checkout=? WHERE id=?',q.id,o.id)})}catch{ok=false}await telegram(this.env,'answerPreCheckoutQuery',{pre_checkout_query_id:q.id,ok,...(!ok?{error_message:'Счёт недействителен. Создай новый счёт в игре.'}:{})});return}
     const m=u.message,p=m?.successful_payment;if(p)this.tx(()=>{const o=this.match(p,m.from.id),charge=p.telegram_payment_charge_id;if(!charge)throw Error('Нет идентификатора платежа.');if(o.charge){if(o.charge!==charge)throw Error('Повторный платёж.');return}this.run('UPDATE orders SET charge=? WHERE id=?',charge,o.id);this.credit(o.uid,o.coins,'stars','stars:'+charge)});
-    if(m?.text&&/^\/(paysupport|support|terms)(?:@\w+)?(?:\s|$)/.test(m.text))await telegram(this.env,'sendMessage',{chat_id:m.chat.id,text:m.text.startsWith('/terms')?terms:(this.env.PAY_SUPPORT||'Поддержка будет указана здесь.')});
+    if(m?.text&&/^\/(paysupport|support|terms)(?:@\w+)?(?:\s|$)/.test(m.text)){
+      const reply=m.text.startsWith('/terms')?terms:`Вопросы по покупкам Tinerex: ${this.env.PAY_SUPPORT||'контакт поддержки появится перед запуском покупок'}. Telegram не рассматривает обращения по платежам этого бота.`;
+      await telegram(this.env,'sendMessage',{chat_id:m.chat.id,text:reply});
+    }
   }
   async fetch(request){try{const path=new URL(request.url).pathname,b=await request.json();if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
     if(path==='/api/state')return json(this.state(u.id));if(path==='/api/bonus'){this.bonus(u.id);return json(this.state(u.id))}if(path==='/api/bet'){this.bet(u.id,b);return json(this.state(u.id))}if(path==='/api/invoice')return json(await this.invoice(u.id,b));return fail('Не найдено.',404)
