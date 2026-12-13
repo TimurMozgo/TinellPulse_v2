@@ -544,7 +544,7 @@ function render(){
   renderCountdown();
   el('legend').textContent=s.bet?'● Твоя ставка · '+(s.bet.side?'Вниз':'Вверх')+' · '+priceText(s.bet.price)+' · '+timeText(s.bet.placed):'';
   el('legend').style.color=s.bet?.side?'#ff8093':'#53e5b4';
-  el('balance').textContent=units(s.balance);renderFeed();el('pool').textContent=waiting?'—':units(total());
+  el('balance').textContent=online&&!serverReady?'—':units(s.balance);renderFeed();el('pool').textContent=waiting?'—':units(total());
   el('fill').style.width=waiting?'50%':(total()?s.pools[0]/total()*100:50)+'%';
   el('bankUp').textContent=waiting?'—':units(s.pools[0]);
   el('bankDown').textContent=waiting?'—':units(s.pools[1]);
@@ -651,9 +651,19 @@ for(const b of document.querySelectorAll('[data-coins]'))b.onclick=()=>{el('coin
 async function api(route,data={}){
   if(!tg?.initData)throw Error('Для общего баланса открой игру через Telegram-бота.');
   const response=await fetch('/api/'+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...data,initData:tg.initData}),signal:AbortSignal.timeout(10000)});
+  if(!response.headers.get('content-type')?.includes('application/json'))throw Error('Сервер игры временно недоступен. Баланс и ставки не загружены.');
   const result=await response.json();if(!response.ok)throw Error(result.error||'Нет связи с сервером');return result;
 }
 function showProfilePhoto(token,name){const photo=el('profilePhoto'),fallback=el('profileFallback');fallback.textContent=(name||'И').slice(0,1).toUpperCase();if(!token){photo.hidden=true;fallback.hidden=false;return}if(photo.dataset.token===token)return;photo.dataset.token=token;photo.onload=()=>{photo.hidden=false;fallback.hidden=true};photo.onerror=()=>{photo.hidden=true;fallback.hidden=false};photo.src=avatarUrl(token)}
+function showTelegramProfile(){
+  const user=tg?.initData&&tg.initDataUnsafe?.user;
+  if(!user?.id){if(online)el('playerHandle').textContent='Подключаем профиль…';return}
+  const name=[user.first_name,user.last_name].filter(Boolean).join(' ').slice(0,64)||'Игрок';
+  el('playerName').textContent=name;el('playerHandle').textContent=user.username?'@'+user.username:'Игрок Telegram';
+  const url=String(user.photo_url||'');if(!/^https:\/\//i.test(url)){showProfilePhoto(null,name);return}
+  const photo=el('profilePhoto'),fallback=el('profileFallback');fallback.textContent=name.slice(0,1).toUpperCase();photo.dataset.token='telegram:'+user.id;photo.onload=()=>{photo.hidden=false;fallback.hidden=true};photo.onerror=()=>{photo.hidden=true;fallback.hidden=false};photo.src=url;
+}
+showTelegramProfile();
 function applyServer(data){
   if(serverData&&data.now<serverData.now)return;
   data.receivedLocal=Date.now();serverData=data;serverReady=true;serverFresh=data.fresh;
