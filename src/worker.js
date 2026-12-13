@@ -1,0 +1,111 @@
+import {DurableObject} from 'cloudflare:workers';
+const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
+const fail=(message,status=400)=>json({error:message},status);
+const enc=new TextEncoder();
+async function hmac(key,data){const k=await crypto.subtle.importKey('raw',typeof key==='string'?enc.encode(key):key,{name:'HMAC',hash:'SHA-256'},false,['sign']);return new Uint8Array(await crypto.subtle.sign('HMAC',k,enc.encode(data)))}
+async function auth(raw,token){
+  if(!token||typeof raw!=='string'||raw.length>12000)throw Error('Открой игру через Telegram-бота.');
+  const p=new URLSearchParams(raw),keys=[...p.keys()],hash=p.get('hash');
+  if(!hash||!/^[0-9a-f]{64}$/i.test(hash)||new Set(keys).size!==keys.length)throw Error('Неверная подпись Telegram.');
+  p.delete('hash');p.delete('signature');
+  const secret=await hmac('WebAppData',token);
+  const actual=await hmac(secret,[...p].sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>k+'='+v).join('\n'));
+  const expected=Uint8Array.from(hash.match(/../g),x=>parseInt(x,16));let difference=0;for(let i=0;i<32;i++)difference|=actual[i]^expected[i];
+  if(difference)throw Error('Неверная подпись Telegram.');
+  const age=Date.now()/1000-Number(p.get('auth_date'));if(!Number.isFinite(age)||age < -30||age>3600)throw Error('Сессия истекла. Открой игру заново.');
+  const u=JSON.parse(p.get('user')||'null');if(!Number.isSafeInteger(u?.id)||u.id<=0)throw Error('Нет пользователя Telegram.');
+  return {...u,start:p.get('start_param')||''};
+}
+const terms='Tinerex — виртуальные игровые монеты без вывода и обмена на деньги или призы. 50 бесплатных монет каждые 24 часа после нажатия «Забрать». Ставка от 10. Победители делят 95% банка пропорционально ставкам. При равной цене, отсутствии подтверждённых котировок или ставок на обе стороны — возврат. Покупка не гарантирует победу. По платежам обратитесь в поддержку проекта.';
+async function telegram(env,method,data){
+  const r=await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
+  const result=await r.json();if(!r.ok||!result.ok)throw Error('Ошибка Telegram: '+method);return result.result;
+}
+export class Game extends DurableObject{
+  constructor(ctx,env){super(ctx,env);this.db=ctx.storage.sql;this.env=env;this.db.exec(`
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,username TEXT,balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0),bonus_at INTEGER,referrer INTEGER);
+    CREATE TABLE IF NOT EXISTS rounds(id INTEGER PRIMARY KEY,start INTEGER,finish INTEGER,status TEXT NOT NULL DEFAULT 'open',price INTEGER);
+    CREATE TABLE IF NOT EXISTS bets(id TEXT PRIMARY KEY,uid INTEGER,round INTEGER,amount INTEGER,side INTEGER,price INTEGER,placed INTEGER,outcome TEXT,payout INTEGER,UNIQUE(uid,round));
+    CREATE TABLE IF NOT EXISTS quotes(time INTEGER PRIMARY KEY,price INTEGER);
+    CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,uid INTEGER,coins INTEGER,stars INTEGER,created INTEGER,link TEXT,charge TEXT UNIQUE,checkout TEXT,refunded INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS ledger(id TEXT PRIMARY KEY,uid INTEGER,delta INTEGER,kind TEXT,created INTEGER);
+    CREATE INDEX IF NOT EXISTS bets_round ON bets(round);CREATE INDEX IF NOT EXISTS users_referrer ON users(referrer);
+  `)}
+  get(q,...v){return this.db.exec(q,...v).toArray()[0]}
+  all(q,...v){return this.db.exec(q,...v).toArray()}
+  run(q,...v){this.db.exec(q,...v)}
+  tx(fn){return this.ctx.storage.transactionSync(fn)}
+  credit(uid,delta,kind,id=crypto.randomUUID()){
+    this.run('INSERT INTO ledger VALUES(?,?,?,?,?)',id,uid,delta,kind,Date.now());
+    this.run('UPDATE users SET balance=balance+? WHERE id=?',delta,uid);
+  }
+  async market(){
+    const now=Date.now(),last=this.ctx.storage.kv.get('marketAt')||0;
+    if(now-last<950)return;
+    try{
+      const r=await fetch('https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=120');
+      if(!r.ok)throw Error('Binance unavailable');const rows=await r.json();
+      this.tx(()=>{for(const row of rows){const time=Number(row[0]),price=Math.round(Number(row[4])*100),end=Number(row[6]);if(Number.isSafeInteger(time)&&Number.isSafeInteger(price)&&price>0&&end<now-100&&time>now-180000)this.run('INSERT OR REPLACE INTO quotes VALUES(?,?)',time,price)}this.run('DELETE FROM quotes WHERE time<?',now-180000)});
+      this.ctx.storage.kv.put('marketAt',now);
+    }catch{this.ctx.storage.kv.put('marketAt',now-300)}
+  }
+  fresh(){const q=this.get('SELECT * FROM quotes ORDER BY time DESC LIMIT 1');return q&&Date.now()-q.time<5000&&Date.now()-(this.ctx.storage.kv.get('marketAt')||0)<5000?q:null}
+  round(){const now=Date.now(),id=Math.floor(now/45000);this.run('INSERT OR IGNORE INTO rounds(id,start,finish) VALUES(?,?,?)',id,id*45000+15000,id*45000+45000);return this.get('SELECT * FROM rounds WHERE id=?',id)}
+  settle(){
+    this.tx(()=>{
+      const now=Date.now();
+      for(const r of this.all("SELECT * FROM rounds WHERE status!='done'")){
+        const start=this.get('SELECT price FROM quotes WHERE time=?',r.start-1000),end=this.get('SELECT price FROM quotes WHERE time=?',r.finish-1000);
+        if(!r.price&&now>=r.start&&start){r.price=start.price;this.run("UPDATE rounds SET price=?,status='run' WHERE id=?",r.price,r.id)}
+        if(now<r.finish||(!(r.price&&end)&&now<r.finish+8000))continue;
+        const bets=this.all('SELECT * FROM bets WHERE round=?',r.id),pools=[0,0];for(const b of bets)pools[b.side]+=b.amount;
+        const refund=!r.price||!end||end.price===r.price||!pools[0]||!pools[1];
+        for(const b of bets){const win=!refund&&(end.price>r.price?0:1)===b.side;const payout=refund?b.amount:win?Number(BigInt(b.amount)*BigInt(pools[0]+pools[1])*95n/(100n*BigInt(pools[b.side]))):0;
+          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',refund?'refund':win?'win':'loss',payout,b.id);this.credit(b.uid,payout,'settlement','settle:'+b.id)}
+        this.run("UPDATE rounds SET status='done' WHERE id=?",r.id)
+      }
+      this.round();
+    });
+  }
+  async alarm(){await this.market();this.settle();await this.ctx.storage.setAlarm(this.nextAlarm())}
+  nextAlarm(){const now=Date.now(),open=this.all("SELECT finish FROM rounds WHERE status!='done' AND finish<=? LIMIT 1",now-8000);return open.length?now+3000:Math.floor(now/45000)*45000+45000+1500}
+  async startAlarm(){if(!await this.ctx.storage.getAlarm())await this.ctx.storage.setAlarm(this.nextAlarm())}
+  session(user){this.tx(()=>{const old=this.get('SELECT id FROM users WHERE id=?',user.id);const name=String(user.first_name||'Игрок').slice(0,64),username=String(user.username||'').slice(0,64);
+    if(old)this.run('UPDATE users SET name=?,username=? WHERE id=?',name,username,user.id);
+    else{const ref=Number(/^ref_(\d+)$/.exec(user.start||'')?.[1]);const owner=ref!==user.id?this.get('SELECT id FROM users WHERE id=?',ref||0):null;this.run('INSERT INTO users(id,name,username,referrer) VALUES(?,?,?,?)',user.id,name,username,owner?.id||null)}})}
+  state(uid){this.settle();const u=this.get('SELECT * FROM users WHERE id=?',uid),r=this.round();if(!u)throw Error('Нет пользователя.');const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
+    const feed=this.all('SELECT b.*,u.name FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id).map(b=>({...b,mine:b.uid===uid,uid:undefined}));
+    return {now:Date.now(),user:{name:u.name,username:u.username},balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:`https://t.me/${this.env.BOT_USERNAME}?startapp=ref_${uid}`,pack:{coinsPerStar:2,enabled:this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
+  }
+  bonus(uid){this.tx(()=>{const u=this.get('SELECT * FROM users WHERE id=?',uid);if(u.bonus_at!==null&&Date.now()<u.bonus_at+86400000)throw Error('Бонус пока недоступен.');this.credit(uid,5000,'daily');this.run('UPDATE users SET bonus_at=? WHERE id=?',Date.now(),uid)})}
+  bet(uid,b){this.settle();this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(!q||b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок закрыт или котировка устарела.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,Date.now());this.credit(uid,-b.amount,'bet','bet:'+id)})}
+  async invoice(uid,b){const quantity=b.quantity,price=Math.ceil(quantity/2);if(!Number.isSafeInteger(quantity)||quantity<1||quantity>20000)throw Error('Укажи целое количество от 1 до 20 000 монет.');if(b.acceptTerms!==true)throw Error('Подтверди условия покупки.');if(this.env.PURCHASES_ENABLED!=='1'||!this.env.PAY_SUPPORT)throw Error('Покупки пока не подключены.');
+    let o=this.get('SELECT * FROM orders WHERE uid=? AND coins=? AND charge IS NULL AND checkout IS NULL AND created>? ORDER BY created DESC LIMIT 1',uid,quantity*100,Date.now()-60000);if(o){if(o.link)return {url:o.link};throw Error('Счёт создаётся, попробуй позже.')}
+    const id=crypto.randomUUID();this.run('INSERT INTO orders(id,uid,coins,stars,created) VALUES(?,?,?,?,?)',id,uid,quantity*100,price,Date.now());
+    try{const url=await telegram(this.env,'createInvoiceLink',{title:quantity+' Tinerex',description:'Виртуальные монеты для игры. Без вывода и обмена на деньги или призы.',payload:id,provider_token:'',currency:'XTR',prices:[{label:quantity+' Tinerex',amount:price}]});this.run('UPDATE orders SET link=? WHERE id=?',url,id);return {url}}
+    catch(e){this.run('DELETE FROM orders WHERE id=? AND charge IS NULL',id);throw e}
+  }
+  match(p,uid){const o=this.get('SELECT * FROM orders WHERE id=?',p.invoice_payload);if(!o||o.uid!==uid||p.currency!=='XTR'||p.total_amount!==o.stars)throw Error('Параметры платежа не совпали.');return o}
+  async update(u){const q=u.pre_checkout_query;if(q){let ok=true;try{this.tx(()=>{const o=this.match(q,q.from.id);if(o.charge||Date.now()-o.created>3600000||(o.checkout&&o.checkout!==q.id))throw Error();this.run('UPDATE orders SET checkout=? WHERE id=?',q.id,o.id)})}catch{ok=false}await telegram(this.env,'answerPreCheckoutQuery',{pre_checkout_query_id:q.id,ok,...(!ok?{error_message:'Счёт недействителен. Создай новый счёт в игре.'}:{})});return}
+    const m=u.message,p=m?.successful_payment;if(p)this.tx(()=>{const o=this.match(p,m.from.id),charge=p.telegram_payment_charge_id;if(!charge)throw Error('Нет идентификатора платежа.');if(o.charge){if(o.charge!==charge)throw Error('Повторный платёж.');return}this.run('UPDATE orders SET charge=? WHERE id=?',charge,o.id);this.credit(o.uid,o.coins,'stars','stars:'+charge)});
+    if(m?.text&&/^\/(paysupport|support|terms)(?:@\w+)?(?:\s|$)/.test(m.text))await telegram(this.env,'sendMessage',{chat_id:m.chat.id,text:m.text.startsWith('/terms')?terms:(this.env.PAY_SUPPORT||'Поддержка будет указана здесь.')});
+  }
+  async fetch(request){try{const path=new URL(request.url).pathname,b=await request.json();if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
+    if(path==='/api/state')return json(this.state(u.id));if(path==='/api/bonus'){this.bonus(u.id);return json(this.state(u.id))}if(path==='/api/bet'){this.bet(u.id,b);return json(this.state(u.id))}if(path==='/api/invoice')return json(await this.invoice(u.id,b));return fail('Не найдено.',404)
+  }catch(e){return fail(e.message,request.url.includes('/telegram/webhook')?500:400)}}
+}
+export default {async fetch(request,env){
+  const url=new URL(request.url),origin=request.headers.get('origin');
+  const pages=env.GITHUB_PAGES_ORIGIN||'';
+  const cors=origin===pages&&url.pathname.startsWith('/api/');
+  if(request.method==='OPTIONS'&&cors)return new Response(null,{status:204,headers:{'access-control-allow-origin':pages,'access-control-allow-methods':'POST, OPTIONS','access-control-allow-headers':'content-type','access-control-max-age':'3600','vary':'Origin'}});
+  if(request.method==='GET')return env.ASSETS.fetch(request);
+  let response;
+  if(request.method!=='POST'||!url.pathname.startsWith('/api/')&&url.pathname!=='/telegram/webhook')response=fail('Не найдено.',404);
+  else if(request.headers.get('content-type')?.startsWith('application/json')!==true)response=fail('Ожидается JSON.',415);
+  else if(url.pathname==='/telegram/webhook'&&(!env.WEBHOOK_SECRET||request.headers.get('x-telegram-bot-api-secret-token')!==env.WEBHOOK_SECRET))response=fail('Запрещено.',403);
+  else if(url.pathname.startsWith('/api/')&&origin!==url.origin&&!cors)response=fail('Запрещено.',403);
+  else response=await env.GAME.get(env.GAME.idFromName('global')).fetch(request);
+  if(cors){response=new Response(response.body,response);response.headers.set('access-control-allow-origin',pages);response.headers.set('vary','Origin')}
+  return response;
+}};

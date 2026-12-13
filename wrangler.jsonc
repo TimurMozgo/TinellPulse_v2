@@ -1,0 +1,9 @@
+{
+  "name": "t-pulse",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-12",
+  "assets": {"directory": "./public", "binding": "ASSETS"},
+  "durable_objects": {"bindings": [{"name":"GAME", "class_name":"Game"}]},
+  "migrations": [{"tag":"v1", "new_sqlite_classes":["Game"]}],
+  "vars": {"BOT_USERNAME":"TinellPulsebot", "PURCHASES_ENABLED":"0", "GITHUB_PAGES_ORIGIN":"https://timurmozgo.github.io"}
+}
