@@ -5,5 +5,5 @@
   "assets": {"directory": "./public", "binding": "ASSETS"},
   "durable_objects": {"bindings": [{"name":"GAME", "class_name":"Game"}]},
   "migrations": [{"tag":"v1", "new_sqlite_classes":["Game"]}],
-  "vars": {"BOT_USERNAME":"TinellPulsebot", "PURCHASES_ENABLED":"0", "PAY_SUPPORT":"@tinellar", "GITHUB_PAGES_ORIGIN":"https://timurmozgo.github.io"}
+  "vars": {"BOT_USERNAME":"TinellPulsebot", "PURCHASES_ENABLED":"1", "PAY_SUPPORT":"@tinellar", "GITHUB_PAGES_ORIGIN":"https://timurmozgo.github.io"}
 }
