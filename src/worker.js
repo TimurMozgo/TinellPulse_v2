@@ -78,6 +78,19 @@ export class Game extends DurableObject{
   session(user){this.tx(()=>{const old=this.get('SELECT id,name,username,avatar_token FROM users WHERE id=?',user.id);const name=String(user.first_name||'Игрок').slice(0,64),username=String(user.username||'').slice(0,64);
     if(old){if(old.name!==name||old.username!==username||!old.avatar_token)this.run('UPDATE users SET name=?,username=?,avatar_token=COALESCE(avatar_token,?) WHERE id=?',name,username,crypto.randomUUID(),user.id)}
     else{const ref=Number(/^ref_(\d+)$/.exec(user.start||'')?.[1]);const owner=ref!==user.id?this.get('SELECT id FROM users WHERE id=?',ref||0):null;this.run('INSERT INTO users(id,name,username,referrer,avatar_token) VALUES(?,?,?,?,?)',user.id,name,username,owner?.id||null,crypto.randomUUID());if(owner)this.credit(owner.id,500,'referral','ref:'+user.id)}})}
+  stats(){
+    const users=this.all('SELECT id,name,username,balance,referrer FROM users ORDER BY id');
+    const paid=this.all("SELECT o.id,o.uid,o.coins,o.stars,o.charge,l.created paid_at FROM orders o LEFT JOIN ledger l ON l.id='stars:'||o.charge WHERE o.charge IS NOT NULL ORDER BY l.created DESC,o.created DESC");
+    const names=new Map(users.map(u=>[u.id,u.name]));
+    const invites=new Map(),purchases=new Map();
+    for(const u of users)if(u.referrer)invites.set(u.referrer,(invites.get(u.referrer)||0)+1);
+    for(const o of paid){const p=purchases.get(o.uid)||{coins:0,stars:0};p.coins+=o.coins;p.stars+=o.stars;purchases.set(o.uid,p)}
+    const updatedAt=new Date().toISOString();
+    return {updatedAt,
+      players:users.map(u=>[String(u.id),u.name,u.username?'@'+u.username:'',u.balance/100,u.referrer?String(u.referrer):'',invites.get(u.id)||0,(purchases.get(u.id)?.coins||0)/100,purchases.get(u.id)?.stars||0,updatedAt]),
+      referrals:users.filter(u=>u.referrer).map(u=>[String(u.id),u.name,String(u.referrer),names.get(u.referrer)||'',5]),
+      purchases:paid.map(o=>[o.id,String(o.uid),names.get(o.uid)||'',o.coins/100,o.stars,o.paid_at?new Date(o.paid_at).toISOString():'',o.charge])};
+  }
   state(uid){this.settle();const u=this.get('SELECT * FROM users WHERE id=?',uid),r=this.round();if(!u)throw Error('Нет пользователя.');const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
     const feed=this.all('SELECT b.*,u.name,u.avatar_token FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id).map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,uid:undefined}));
     return {now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},tutorialSeen:!!u.tutorial_seen,balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:`https://t.me/${this.env.BOT_USERNAME}?start=ref_${uid}`,pack:{coinsPerStar:2,enabled:this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
@@ -103,14 +116,14 @@ export class Game extends DurableObject{
     }
   }
   async avatar(token){const user=this.get('SELECT id FROM users WHERE avatar_token=?',token);if(!user)return fail('Нет аватарки.',404);try{const photos=await telegram(this.env,'getUserProfilePhotos',{user_id:user.id,limit:1});const fileId=photos.photos?.[0]?.at(-1)?.file_id;if(!fileId)return fail('Нет аватарки.',404);const file=await telegram(this.env,'getFile',{file_id:fileId});const image=await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${file.file_path}`);if(!image.ok)return fail('Нет аватарки.',404);return new Response(image.body,{headers:{'content-type':image.headers.get('content-type')||'image/jpeg','cache-control':'public, max-age=3600'}})}catch{return fail('Нет аватарки.',404)}}
-  async fetch(request){try{const path=new URL(request.url).pathname;if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(path))return this.avatar(path.slice(8));const b=await request.json();if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
+  async fetch(request){try{const path=new URL(request.url).pathname;if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(path))return this.avatar(path.slice(8));const b=await request.json();if(path==='/api/admin/stats'){if(!this.env.STATS_EXPORT_TOKEN||request.headers.get('authorization')!=='Bearer '+this.env.STATS_EXPORT_TOKEN)return fail('Запрещено.',403);return json(this.stats())}if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
     if(path==='/api/state')return json(this.state(u.id));if(path==='/api/tour-complete'){this.run('UPDATE users SET tutorial_seen=1 WHERE id=?',u.id);return json({ok:true})}if(path==='/api/bonus'){this.bonus(u.id);return json(this.state(u.id))}if(path==='/api/bet'){this.bet(u.id,b);return json(this.state(u.id))}if(path==='/api/invoice')return json(await this.invoice(u.id,b));return fail('Не найдено.',404)
   }catch(e){return fail(e.message,request.url.includes('/telegram/webhook')?500:400)}}
 }
 export default {async fetch(request,env,ctx){
   const url=new URL(request.url),origin=request.headers.get('origin');
   const pages=env.GITHUB_PAGES_ORIGIN||'';
-  const cors=origin===pages&&url.pathname.startsWith('/api/');
+  const cors=origin===pages&&url.pathname.startsWith('/api/')&&url.pathname!=='/api/admin/stats';
   if(request.method==='OPTIONS'&&cors)return new Response(null,{status:204,headers:{'access-control-allow-origin':pages,'access-control-allow-methods':'POST, OPTIONS','access-control-allow-headers':'content-type','access-control-max-age':'3600','vary':'Origin'}});
   if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(url.pathname)){
     const cache=caches.default,cached=await cache.match(request);if(cached)return cached;
@@ -122,7 +135,8 @@ export default {async fetch(request,env,ctx){
   if(request.method!=='POST'||!url.pathname.startsWith('/api/')&&url.pathname!=='/telegram/webhook')response=fail('Не найдено.',404);
   else if(request.headers.get('content-type')?.startsWith('application/json')!==true)response=fail('Ожидается JSON.',415);
   else if(url.pathname==='/telegram/webhook'&&(!env.WEBHOOK_SECRET||request.headers.get('x-telegram-bot-api-secret-token')!==env.WEBHOOK_SECRET))response=fail('Запрещено.',403);
-  else if(url.pathname.startsWith('/api/')&&origin!==url.origin&&!cors)response=fail('Запрещено.',403);
+  else if(url.pathname==='/api/admin/stats'&&(!env.STATS_EXPORT_TOKEN||request.headers.get('authorization')!=='Bearer '+env.STATS_EXPORT_TOKEN))response=fail('Запрещено.',403);
+  else if(url.pathname.startsWith('/api/')&&url.pathname!=='/api/admin/stats'&&origin!==url.origin&&!cors)response=fail('Запрещено.',403);
   else response=await env.GAME.get(env.GAME.idFromName('global')).fetch(request);
   if(cors){response=new Response(response.body,response);response.headers.set('access-control-allow-origin',pages);response.headers.set('vary','Origin')}
   return response;
