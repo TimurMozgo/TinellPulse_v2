@@ -1,0 +1,14 @@
+#tourShield{position:fixed;inset:0;z-index:9997;background:transparent}
+#tourFocus{position:fixed;z-index:9998;pointer-events:none;border:3px solid #d9a3ff;border-radius:24px;box-shadow:0 0 0 200vmax rgba(8,3,24,.76),0 0 28px #b64cffaa,inset 0 0 18px #b64cff44;transition:top .32s ease,left .32s ease,width .32s ease,height .32s ease,opacity .22s ease;opacity:0}
+#tourCard{position:fixed;z-index:9999;left:50%;bottom:max(18px,env(safe-area-inset-bottom));width:min(calc(100vw - 28px),470px);padding:20px 20px 18px;transform:translateX(-50%);border:1px solid #d4a4ff99;border-radius:25px;background:linear-gradient(145deg,#54216f,#301447 60%,#211033);box-shadow:0 20px 65px #07020bc9,inset 0 1px 0 #ffffff45;color:white;transition:opacity .22s ease,transform .22s ease;opacity:0}
+#tourCard h2{margin:0 0 10px;font-size:23px;line-height:1.15;color:white}
+#tourCard p{min-height:72px;margin:0 0 16px;font-size:15px;line-height:1.5;color:#f3e9ff}
+#tourCard .tourTop,#tourCard .tourActions{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#tourCard .tourTop{margin-bottom:12px;color:#d9b8ff;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}
+#tourCard button{border:1px solid #ffffff4d;border-radius:15px;padding:11px 18px;color:white;background:#ffffff1f;font-weight:800}
+#tourCard #tourNext{background:linear-gradient(120deg,#b640f2,#7f38e7);border-color:#d991ff;width:50%}
+#tourCard #tourConfirm{border-top:1px solid #ffffff33;padding-top:14px;margin-top:10px}
+#tourCard #tourConfirm[hidden]{display:none}
+#tourCard #tourConfirm p{min-height:0;margin-bottom:10px}
+#tourCard #tourConfirm button{font-size:13px}
+@media(prefers-reduced-motion:reduce){#tourFocus,#tourCard{transition:none}}

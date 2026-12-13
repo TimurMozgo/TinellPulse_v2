@@ -30,7 +30,7 @@ export class Game extends DurableObject{
     CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,uid INTEGER,coins INTEGER,stars INTEGER,created INTEGER,link TEXT,charge TEXT UNIQUE,checkout TEXT,refunded INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS ledger(id TEXT PRIMARY KEY,uid INTEGER,delta INTEGER,kind TEXT,created INTEGER);
     CREATE INDEX IF NOT EXISTS bets_round ON bets(round);CREATE INDEX IF NOT EXISTS users_referrer ON users(referrer);
-  `)}
+  `);try{this.db.exec('ALTER TABLE users ADD COLUMN avatar_token TEXT')}catch{}}
   get(q,...v){return this.db.exec(q,...v).toArray()[0]}
   all(q,...v){return this.db.exec(q,...v).toArray()}
   run(q,...v){this.db.exec(q,...v)}
@@ -70,12 +70,12 @@ export class Game extends DurableObject{
   async alarm(){await this.market();this.settle();await this.ctx.storage.setAlarm(this.nextAlarm())}
   nextAlarm(){const now=Date.now(),open=this.all("SELECT finish FROM rounds WHERE status!='done' AND finish<=? LIMIT 1",now-8000);return open.length?now+3000:Math.floor(now/45000)*45000+45000+1500}
   async startAlarm(){if(!await this.ctx.storage.getAlarm())await this.ctx.storage.setAlarm(this.nextAlarm())}
-  session(user){this.tx(()=>{const old=this.get('SELECT id FROM users WHERE id=?',user.id);const name=String(user.first_name||'Игрок').slice(0,64),username=String(user.username||'').slice(0,64);
-    if(old)this.run('UPDATE users SET name=?,username=? WHERE id=?',name,username,user.id);
-    else{const ref=Number(/^ref_(\d+)$/.exec(user.start||'')?.[1]);const owner=ref!==user.id?this.get('SELECT id FROM users WHERE id=?',ref||0):null;this.run('INSERT INTO users(id,name,username,referrer) VALUES(?,?,?,?)',user.id,name,username,owner?.id||null)}})}
+  session(user){this.tx(()=>{const old=this.get('SELECT id,avatar_token FROM users WHERE id=?',user.id);const name=String(user.first_name||'Игрок').slice(0,64),username=String(user.username||'').slice(0,64);
+    if(old)this.run('UPDATE users SET name=?,username=?,avatar_token=COALESCE(avatar_token,?) WHERE id=?',name,username,crypto.randomUUID(),user.id);
+    else{const ref=Number(/^ref_(\d+)$/.exec(user.start||'')?.[1]);const owner=ref!==user.id?this.get('SELECT id FROM users WHERE id=?',ref||0):null;this.run('INSERT INTO users(id,name,username,referrer,avatar_token) VALUES(?,?,?,?,?)',user.id,name,username,owner?.id||null,crypto.randomUUID());if(owner)this.credit(owner.id,500,'referral','ref:'+user.id)}})}
   state(uid){this.settle();const u=this.get('SELECT * FROM users WHERE id=?',uid),r=this.round();if(!u)throw Error('Нет пользователя.');const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
-    const feed=this.all('SELECT b.*,u.name FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id).map(b=>({...b,mine:b.uid===uid,uid:undefined}));
-    return {now:Date.now(),user:{name:u.name,username:u.username},balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:`https://t.me/${this.env.BOT_USERNAME}?startapp=ref_${uid}`,pack:{coinsPerStar:2,enabled:this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
+    const feed=this.all('SELECT b.*,u.name,u.avatar_token FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id).map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,uid:undefined}));
+    return {now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:`https://t.me/${this.env.BOT_USERNAME}?startapp=ref_${uid}`,pack:{coinsPerStar:2,enabled:this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
   }
   bonus(uid){this.tx(()=>{const u=this.get('SELECT * FROM users WHERE id=?',uid);if(u.bonus_at!==null&&Date.now()<u.bonus_at+86400000)throw Error('Бонус пока недоступен.');this.credit(uid,5000,'daily');this.run('UPDATE users SET bonus_at=? WHERE id=?',Date.now(),uid)})}
   bet(uid,b){this.settle();this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(!q||b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок закрыт или котировка устарела.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,Date.now());this.credit(uid,-b.amount,'bet','bet:'+id)})}
@@ -93,15 +93,21 @@ export class Game extends DurableObject{
       await telegram(this.env,'sendMessage',{chat_id:m.chat.id,text:reply});
     }
   }
-  async fetch(request){try{const path=new URL(request.url).pathname,b=await request.json();if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
+  async avatar(token){const user=this.get('SELECT id FROM users WHERE avatar_token=?',token);if(!user)return fail('Нет аватарки.',404);try{const photos=await telegram(this.env,'getUserProfilePhotos',{user_id:user.id,limit:1});const fileId=photos.photos?.[0]?.at(-1)?.file_id;if(!fileId)return fail('Нет аватарки.',404);const file=await telegram(this.env,'getFile',{file_id:fileId});const image=await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${file.file_path}`);if(!image.ok)return fail('Нет аватарки.',404);return new Response(image.body,{headers:{'content-type':image.headers.get('content-type')||'image/jpeg','cache-control':'public, max-age=3600'}})}catch{return fail('Нет аватарки.',404)}}
+  async fetch(request){try{const path=new URL(request.url).pathname;if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(path))return this.avatar(path.slice(8));const b=await request.json();if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
     if(path==='/api/state')return json(this.state(u.id));if(path==='/api/bonus'){this.bonus(u.id);return json(this.state(u.id))}if(path==='/api/bet'){this.bet(u.id,b);return json(this.state(u.id))}if(path==='/api/invoice')return json(await this.invoice(u.id,b));return fail('Не найдено.',404)
   }catch(e){return fail(e.message,request.url.includes('/telegram/webhook')?500:400)}}
 }
-export default {async fetch(request,env){
+export default {async fetch(request,env,ctx){
   const url=new URL(request.url),origin=request.headers.get('origin');
   const pages=env.GITHUB_PAGES_ORIGIN||'';
   const cors=origin===pages&&url.pathname.startsWith('/api/');
   if(request.method==='OPTIONS'&&cors)return new Response(null,{status:204,headers:{'access-control-allow-origin':pages,'access-control-allow-methods':'POST, OPTIONS','access-control-allow-headers':'content-type','access-control-max-age':'3600','vary':'Origin'}});
+  if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(url.pathname)){
+    const cache=caches.default,cached=await cache.match(request);if(cached)return cached;
+    const response=await env.GAME.get(env.GAME.idFromName('global')).fetch(request);
+    if(response.ok)ctx.waitUntil(cache.put(request,response.clone()));return response;
+  }
   if(request.method==='GET')return env.ASSETS.fetch(request);
   let response;
   if(request.method!=='POST'||!url.pathname.startsWith('/api/')&&url.pathname!=='/telegram/webhook')response=fail('Не найдено.',404);
