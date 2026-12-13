@@ -28,5 +28,5 @@
   by('tourResume').onclick=()=>{by('tourConfirm').hidden=true;by('tourNext').focus()};
   by('tourSkip').onclick=finish;
   addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
-  const poll=setInterval(()=>{if(started||!window.tpulseBootReady||!serverReady||!tg?.initData)return;let localSeen=false;try{localSeen=localStorage.getItem(seenKey)==='1'}catch{}started=true;clearInterval(poll);if(localSeen||serverData?.tutorialSeen){if(localSeen&&!serverData?.tutorialSeen)markSeen();return}shield.hidden=welcome.hidden=false;shield.classList.add('welcome');requestAnimationFrame(()=>{welcome.style.opacity='1';by('welcomeStart').focus()})},500);
+  const poll=setInterval(()=>{if(started||!serverReady||!tg?.initData)return;let localSeen=false;try{localSeen=localStorage.getItem(seenKey)==='1'}catch{}started=true;clearInterval(poll);if(localSeen||serverData?.tutorialSeen){if(localSeen&&!serverData?.tutorialSeen)markSeen();return}shield.hidden=welcome.hidden=false;shield.classList.add('welcome');requestAnimationFrame(()=>{welcome.style.opacity='1';by('welcomeStart').focus()})},500);
 })();
