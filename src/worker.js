@@ -1,6 +1,6 @@
 import {DurableObject} from 'cloudflare:workers';
 import {settleBet} from './settlement.mjs';
-import {buildLeaderboard,LEADERBOARD_SQL} from './leaderboard.mjs';
+import {buildLeaderboard,BACKFILL_STATS_SQL,LEADERBOARD_SQL,RECORD_BET_SQL,SETTLE_BET_SQL} from './leaderboard.mjs';
 const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
 const fail=(message,status=400)=>json({error:message},status);
 const enc=new TextEncoder();
@@ -24,7 +24,7 @@ async function telegram(env,method,data){
   const result=await r.json();if(!r.ok||!result.ok)throw Error('Ошибка Telegram: '+method);return result.result;
 }
 export class Game extends DurableObject{
-  constructor(ctx,env){super(ctx,env);this.db=ctx.storage.sql;this.env=env;this.marketAt=0;this.latestQuote=null;
+  constructor(ctx,env){super(ctx,env);this.db=ctx.storage.sql;this.env=env;this.marketAt=0;this.latestQuote=null;this.leaderRows=null;this.leaderAt=0;this.roundCache=null;
     const exists=this.db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").toArray().length>0;
     if(!exists)this.db.exec(`
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,username TEXT,balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0),bonus_at INTEGER,referrer INTEGER);
@@ -37,7 +37,10 @@ export class Game extends DurableObject{
   `);
     const columns=this.db.exec('PRAGMA table_info(users)').toArray().map(c=>c.name);
     if(!columns.includes('avatar_token'))this.db.exec('ALTER TABLE users ADD COLUMN avatar_token TEXT');
-    if(!columns.includes('tutorial_seen'))this.db.exec('ALTER TABLE users ADD COLUMN tutorial_seen INTEGER NOT NULL DEFAULT 0')}
+    if(!columns.includes('tutorial_seen'))this.db.exec('ALTER TABLE users ADD COLUMN tutorial_seen INTEGER NOT NULL DEFAULT 0');
+    this.db.exec("CREATE INDEX IF NOT EXISTS rounds_pending ON rounds(status); CREATE INDEX IF NOT EXISTS bets_uid_placed ON bets(uid,placed DESC)");
+    this.db.exec('CREATE TABLE IF NOT EXISTS player_stats(uid INTEGER PRIMARY KEY,games INTEGER NOT NULL DEFAULT 0,wins INTEGER NOT NULL DEFAULT 0,losses INTEGER NOT NULL DEFAULT 0,refunds INTEGER NOT NULL DEFAULT 0,active INTEGER NOT NULL DEFAULT 0,profit INTEGER NOT NULL DEFAULT 0,last_played INTEGER NOT NULL DEFAULT 0)');
+    if(!this.db.exec('SELECT uid FROM player_stats LIMIT 1').toArray().length)this.db.exec(BACKFILL_STATS_SQL)}
   get(q,...v){return this.db.exec(q,...v).toArray()[0]}
   all(q,...v){return this.db.exec(q,...v).toArray()}
   run(q,...v){this.db.exec(q,...v)}
@@ -61,20 +64,23 @@ export class Game extends DurableObject{
   settle(){
     this.tx(()=>{
       const now=Date.now();
-      for(const r of this.all("SELECT * FROM rounds WHERE status!='done'")){
+      for(const r of this.all("SELECT * FROM rounds WHERE status IN ('open','run')")){
         const start=this.get('SELECT price FROM quotes WHERE time=?',r.start-1000),end=this.get('SELECT price FROM quotes WHERE time=?',r.finish-1000);
         if(!r.price&&now>=r.start&&start){r.price=start.price;this.run("UPDATE rounds SET price=?,status='run' WHERE id=?",r.price,r.id)}
         if(now<r.finish||(!(r.price&&end)&&now<r.finish+8000))continue;
         const bets=this.all('SELECT * FROM bets WHERE round=?',r.id);
         for(const b of bets){const {outcome,payout}=settleBet(b,r.price,end?.price);
-          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',outcome,payout,b.id);this.credit(b.uid,payout,'settlement','settle:'+b.id)}
+          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',outcome,payout,b.id);this.credit(b.uid,payout,'settlement','settle:'+b.id);
+          this.run(SETTLE_BET_SQL,Number(outcome==='win'),Number(outcome==='loss'),Number(outcome==='refund'),outcome==='refund'?0:payout-b.amount,b.uid);
+          this.leaderRows=null}
         this.run("UPDATE rounds SET status='done' WHERE id=?",r.id)
+        this.roundCache=null;
       }
       this.round();
     });
   }
   async alarm(){await this.market();this.settle();await this.ctx.storage.setAlarm(this.nextAlarm())}
-  nextAlarm(){const now=Date.now(),open=this.all("SELECT finish FROM rounds WHERE status!='done' AND finish<=? LIMIT 1",now-8000);return open.length?now+3000:Math.floor(now/45000)*45000+45000+1500}
+  nextAlarm(){const now=Date.now(),open=this.all("SELECT finish FROM rounds WHERE status IN ('open','run') AND finish<=? LIMIT 1",now-8000);return open.length?now+3000:Math.floor(now/45000)*45000+45000+1500}
   async startAlarm(){if(!await this.ctx.storage.getAlarm())await this.ctx.storage.setAlarm(this.nextAlarm())}
   session(user){this.tx(()=>{const old=this.get('SELECT id,name,username,avatar_token FROM users WHERE id=?',user.id);const name=String(user.first_name||'Игрок').slice(0,64),username=String(user.username||'').slice(0,64);
     if(old){if(old.name!==name||old.username!==username||!old.avatar_token)this.run('UPDATE users SET name=?,username=?,avatar_token=COALESCE(avatar_token,?) WHERE id=?',name,username,crypto.randomUUID(),user.id)}
@@ -93,15 +99,17 @@ export class Game extends DurableObject{
       purchases:paid.map(o=>[o.id,String(o.uid),names.get(o.uid)||'',o.coins/100,o.stars,o.paid_at?new Date(o.paid_at).toISOString():'',o.charge])};
   }
   leaderboard(uid){
-    const rows=this.all(LEADERBOARD_SQL);
-    return buildLeaderboard(rows,uid);
+    if(!this.leaderRows||Date.now()-this.leaderAt>30000){this.leaderRows=this.all(LEADERBOARD_SQL);this.leaderAt=Date.now()}
+    return buildLeaderboard(this.leaderRows,uid,this.leaderAt);
   }
-  state(uid){this.settle();const u=this.get('SELECT * FROM users WHERE id=?',uid),r=this.round();if(!u)throw Error('Нет пользователя.');const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
-    const feed=this.all('SELECT b.*,u.name,u.avatar_token FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id).map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,uid:undefined}));
+  state(uid){const u=this.get('SELECT * FROM users WHERE id=?',uid),r=this.round();if(!u)throw Error('Нет пользователя.');
+    if(!this.roundCache||this.roundCache.id!==r.id){const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
+      const feed=this.all('SELECT b.*,u.name,u.avatar_token FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id);this.roundCache={id:r.id,pools,feed}}
+    const pools=this.roundCache.pools,feed=this.roundCache.feed.map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,uid:undefined}));
     return {now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},tutorialSeen:!!u.tutorial_seen,balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:`https://t.me/${this.env.BOT_USERNAME}?start=ref_${uid}`,pack:{coinsPerStar:2,enabled:this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
   }
   bonus(uid){this.tx(()=>{const u=this.get('SELECT * FROM users WHERE id=?',uid);if(u.bonus_at!==null&&Date.now()<u.bonus_at+86400000)throw Error('Бонус пока недоступен.');this.credit(uid,5000,'daily');this.run('UPDATE users SET bonus_at=? WHERE id=?',Date.now(),uid)})}
-  bet(uid,b){this.settle();this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(!q||b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок закрыт или котировка устарела.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,Date.now());this.credit(uid,-b.amount,'bet','bet:'+id)})}
+  bet(uid,b){this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(!q||b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок закрыт или котировка устарела.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID(),placed=Date.now();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,placed);this.credit(uid,-b.amount,'bet','bet:'+id);this.run(RECORD_BET_SQL,uid,placed)});this.leaderRows=null;this.roundCache=null}
   async invoice(uid,b){const quantity=b.quantity,price=Math.ceil(quantity/2);if(!Number.isSafeInteger(quantity)||quantity<1||quantity>20000)throw Error('Укажи целое количество от 1 до 20 000 монет.');if(b.acceptTerms!==true)throw Error('Подтверди условия покупки.');if(this.env.PURCHASES_ENABLED!=='1'||!this.env.PAY_SUPPORT)throw Error('Покупки пока не подключены.');
     let o=this.get('SELECT * FROM orders WHERE uid=? AND coins=? AND charge IS NULL AND checkout IS NULL AND created>? ORDER BY created DESC LIMIT 1',uid,quantity*100,Date.now()-60000);if(o){if(o.link)return {url:o.link};throw Error('Счёт создаётся, попробуй позже.')}
     const id=crypto.randomUUID();this.run('INSERT INTO orders(id,uid,coins,stars,created) VALUES(?,?,?,?,?)',id,uid,quantity*100,price,Date.now());

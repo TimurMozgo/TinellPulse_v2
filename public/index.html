@@ -744,7 +744,7 @@ async function syncServer(){
     serverSyncBusy=false;
     const serverNow=serverData?.now+Date.now()-serverData?.receivedLocal;
     const until=serverReady&&Number.isFinite(serverNow)?s.end-serverNow:0;
-    const delay=document.hidden?30000:until>0?Math.min(8000,Math.max(1200,until+1200)):8000;
+    const delay=document.hidden?60000:until>0?Math.min(15000,Math.max(1200,until+1200)):15000;
     setTimeout(syncServer,delay);
   }
 }
