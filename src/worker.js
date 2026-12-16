@@ -1,5 +1,5 @@
 import {DurableObject} from 'cloudflare:workers';
-import {settleBet} from './settlement.mjs';
+import {settleBet,settleDemoBet} from './settlement.mjs';
 import {buildLeaderboard,BACKFILL_STATS_SQL,LEADERBOARD_SQL,RECORD_BET_SQL,SETTLE_BET_SQL} from './leaderboard.mjs';
 const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
 const fail=(message,status=400)=>json({error:message},status);
@@ -19,6 +19,13 @@ async function auth(raw,token){
   return {...u,start:p.get('start_param')||''};
 }
 const terms='Tinerex — виртуальные игровые монеты без вывода и обмена на деньги или призы. 50 бесплатных монет каждые 24 часа после нажатия «Забрать». Ставка от 10. Победа выплачивается по коэффициенту 1,85× от суммы ставки, даже если игрок в раунде один. При равной цене или отсутствии подтверждённых котировок — возврат. Покупка не гарантирует победу. По платежам обратитесь в поддержку проекта.';
+const demoBots=[
+  {id:-1,name:'ВОВАНАТАМАН',side:0,amount:1000},
+  {id:-2,name:'LeraMoon',side:1,amount:2000},
+  {id:-3,name:'KIRILL_77',side:0,amount:1000},
+  {id:-4,name:'Мистер Лис',side:1,amount:1500},
+  {id:-5,name:'NikaVolt',side:0,amount:2500},
+];
 async function telegram(env,method,data){
   const r=await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
   const result=await r.json();if(!r.ok||!result.ok)throw Error('Ошибка Telegram: '+method);return result.result;
@@ -69,9 +76,11 @@ export class Game extends DurableObject{
         if(!r.price&&now>=r.start&&start){r.price=start.price;this.run("UPDATE rounds SET price=?,status='run' WHERE id=?",r.price,r.id)}
         if(now<r.finish||(!(r.price&&end)&&now<r.finish+8000))continue;
         const bets=this.all('SELECT * FROM bets WHERE round=?',r.id);
-        for(const b of bets){const {outcome,payout}=settleBet(b,r.price,end?.price);
-          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',outcome,payout,b.id);this.credit(b.uid,payout,'settlement','settle:'+b.id);
-          this.run(SETTLE_BET_SQL,Number(outcome==='win'),Number(outcome==='loss'),Number(outcome==='refund'),outcome==='refund'?0:payout-b.amount,b.uid);
+        const pools=[0,0];if(this.demo)for(const b of bets)pools[b.side]+=b.amount;
+        for(const b of bets){const {outcome,payout}=this.demo?settleDemoBet(b,r.price,end?.price,pools):settleBet(b,r.price,end?.price);
+          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',outcome,payout,b.id);
+          if(b.uid>0){this.credit(b.uid,payout,'settlement','settle:'+b.id);
+            this.run(SETTLE_BET_SQL,Number(outcome==='win'),Number(outcome==='loss'),Number(outcome==='refund'),outcome==='refund'?0:payout-b.amount,b.uid)}
           this.leaderRows=null}
         this.run("UPDATE rounds SET status='done' WHERE id=?",r.id)
         this.roundCache=null;
@@ -79,12 +88,20 @@ export class Game extends DurableObject{
       this.round();
     });
   }
-  async alarm(){await this.market();this.settle();await this.ctx.storage.setAlarm(this.nextAlarm())}
+  async alarm(){await this.market();this.settle();if(this.demo&&Date.now()<this.demoActiveUntil)this.seedBots();if(!this.demo||Date.now()<this.demoActiveUntil)await this.ctx.storage.setAlarm(this.nextAlarm())}
   nextAlarm(){const now=Date.now(),open=this.all("SELECT finish FROM rounds WHERE status IN ('open','run') AND finish<=? LIMIT 1",now-8000);return open.length?now+3000:Math.floor(now/45000)*45000+45000+1500}
   async startAlarm(){if(!await this.ctx.storage.getAlarm())await this.ctx.storage.setAlarm(this.nextAlarm())}
   session(user){this.tx(()=>{const old=this.get('SELECT id,name,username,avatar_token FROM users WHERE id=?',user.id);const name=String(user.first_name||'Игрок').slice(0,64),username=String(user.username||'').slice(0,64);
     if(old){if(old.name!==name||old.username!==username||!old.avatar_token)this.run('UPDATE users SET name=?,username=?,avatar_token=COALESCE(avatar_token,?) WHERE id=?',name,username,crypto.randomUUID(),user.id)}
-    else{const ref=Number(/^ref_(\d+)$/.exec(user.start||'')?.[1]);const owner=ref!==user.id?this.get('SELECT id FROM users WHERE id=?',ref||0):null;this.run('INSERT INTO users(id,name,username,referrer,avatar_token) VALUES(?,?,?,?,?)',user.id,name,username,owner?.id||null,crypto.randomUUID());if(owner)this.credit(owner.id,500,'referral','ref:'+user.id)}})}
+    else{const ref=this.demo?null:Number(/^ref_(\d+)$/.exec(user.start||'')?.[1]);const owner=ref&&ref!==user.id?this.get('SELECT id FROM users WHERE id=?',ref):null;this.run('INSERT INTO users(id,name,username,balance,referrer,avatar_token) VALUES(?,?,?,?,?,?)',user.id,name,username,this.demo?5000:0,owner?.id||null,crypto.randomUUID());if(owner)this.credit(owner.id,500,'referral','ref:'+user.id)}})}
+  seedBots(){
+    const r=this.round(),q=this.fresh();if(!this.demo||!q||Date.now()>=r.start)return;
+    if(this.botRound===r.id)return;
+    if(this.get('SELECT id FROM bets WHERE uid=-5 AND round=?',r.id)){this.botRound=r.id;return}
+    this.tx(()=>{for(const bot of demoBots){const id=`bot:${r.id}:${-bot.id}`;
+      this.run('INSERT OR IGNORE INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,bot.id,r.id,bot.amount,bot.side,q.price,Date.now());
+    }});this.botRound=r.id;this.roundCache=null;
+  }
   stats(){
     const users=this.all('SELECT id,name,username,balance,referrer FROM users ORDER BY id');
     const paid=this.all("SELECT o.id,o.uid,o.coins,o.stars,o.charge,l.created paid_at FROM orders o LEFT JOIN ledger l ON l.id='stars:'||o.charge WHERE o.charge IS NOT NULL ORDER BY l.created DESC,o.created DESC");
@@ -105,11 +122,12 @@ export class Game extends DurableObject{
   state(uid){const u=this.get('SELECT * FROM users WHERE id=?',uid),r=this.round();if(!u)throw Error('Нет пользователя.');
     if(!this.roundCache||this.roundCache.id!==r.id){const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
       const feed=this.all('SELECT b.*,u.name,u.avatar_token FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id);this.roundCache={id:r.id,pools,feed}}
-    const pools=this.roundCache.pools,feed=this.roundCache.feed.map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,uid:undefined}));
-    return {now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},tutorialSeen:!!u.tutorial_seen,balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:`https://t.me/${this.env.BOT_USERNAME}?start=ref_${uid}`,pack:{coinsPerStar:2,enabled:this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
+    const pools=this.roundCache.pools,feed=this.roundCache.feed.map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,bot:b.uid<0,uid:undefined}));
+    return {demo:!!this.demo,now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},tutorialSeen:!!u.tutorial_seen,balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.demo?[]:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:this.demo?'':`https://t.me/${this.env.BOT_USERNAME}?start=ref_${uid}`,pack:{coinsPerStar:2,enabled:!this.demo&&this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
   }
   bonus(uid){this.tx(()=>{const u=this.get('SELECT * FROM users WHERE id=?',uid);if(u.bonus_at!==null&&Date.now()<u.bonus_at+86400000)throw Error('Бонус пока недоступен.');this.credit(uid,5000,'daily');this.run('UPDATE users SET bonus_at=? WHERE id=?',Date.now(),uid)})}
   bet(uid,b){this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(!q||b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок закрыт или котировка устарела.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID(),placed=Date.now();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,placed);this.credit(uid,-b.amount,'bet','bet:'+id);this.run(RECORD_BET_SQL,uid,placed)});this.leaderRows=null;this.roundCache=null}
+  refill(uid){if(!this.demo)throw Error('Не найдено.');this.tx(()=>{const u=this.get('SELECT balance FROM users WHERE id=?',uid);if(!u||u.balance>=1000)throw Error('Тестовые монеты доступны, когда баланс меньше 10.');this.credit(uid,5000-u.balance,'demo_refill')})}
   async invoice(uid,b){const quantity=b.quantity,price=Math.ceil(quantity/2);if(!Number.isSafeInteger(quantity)||quantity<1||quantity>20000)throw Error('Укажи целое количество от 1 до 20 000 монет.');if(b.acceptTerms!==true)throw Error('Подтверди условия покупки.');if(this.env.PURCHASES_ENABLED!=='1'||!this.env.PAY_SUPPORT)throw Error('Покупки пока не подключены.');
     let o=this.get('SELECT * FROM orders WHERE uid=? AND coins=? AND charge IS NULL AND checkout IS NULL AND created>? ORDER BY created DESC LIMIT 1',uid,quantity*100,Date.now()-60000);if(o){if(o.link)return {url:o.link};throw Error('Счёт создаётся, попробуй позже.')}
     const id=crypto.randomUUID();this.run('INSERT INTO orders(id,uid,coins,stars,created) VALUES(?,?,?,?,?)',id,uid,quantity*100,price,Date.now());
@@ -129,18 +147,24 @@ export class Game extends DurableObject{
     }
   }
   async avatar(token){const user=this.get('SELECT id FROM users WHERE avatar_token=?',token);if(!user)return fail('Нет аватарки.',404);try{const photos=await telegram(this.env,'getUserProfilePhotos',{user_id:user.id,limit:1});const fileId=photos.photos?.[0]?.at(-1)?.file_id;if(!fileId)return fail('Нет аватарки.',404);const file=await telegram(this.env,'getFile',{file_id:fileId});const image=await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${file.file_path}`);if(!image.ok)return fail('Нет аватарки.',404);return new Response(image.body,{headers:{'content-type':image.headers.get('content-type')||'image/jpeg','cache-control':'public, max-age=3600'}})}catch{return fail('Нет аватарки.',404)}}
-  async fetch(request){try{const path=new URL(request.url).pathname;if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(path))return this.avatar(path.slice(8));const b=await request.json();if(path==='/api/admin/stats'){if(!this.env.STATS_EXPORT_TOKEN||request.headers.get('authorization')!=='Bearer '+this.env.STATS_EXPORT_TOKEN)return fail('Запрещено.',403);return json(this.stats())}if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);await this.startAlarm();await this.market();this.settle();
-    if(path==='/api/state')return json(this.state(u.id));if(path==='/api/leaderboard')return json(this.leaderboard(u.id));if(path==='/api/tour-complete'){this.run('UPDATE users SET tutorial_seen=1 WHERE id=?',u.id);return json({ok:true})}if(path==='/api/bonus'){this.bonus(u.id);return json(this.state(u.id))}if(path==='/api/bet'){this.bet(u.id,b);return json(this.state(u.id))}if(path==='/api/invoice')return json(await this.invoice(u.id,b));return fail('Не найдено.',404)
+  async fetch(request){try{const originalPath=new URL(request.url).pathname,path=originalPath.replace(/^\/api\/demo\//,'/api/');if(request.method==='GET'&&/^\/(?:demo\/)?avatar\/[0-9a-f-]{36}$/.test(originalPath))return this.avatar(originalPath.split('/').at(-1));const b=await request.json();if(this.demo&&!originalPath.startsWith('/api/demo/'))return fail('Не найдено.',404);if(path==='/api/admin/stats'){if(!this.env.STATS_EXPORT_TOKEN||request.headers.get('authorization')!=='Bearer '+this.env.STATS_EXPORT_TOKEN)return fail('Запрещено.',403);return json(this.stats())}if(path==='/telegram/webhook'){await this.update(b);return json({ok:true})}const u=await auth(b.initData,this.env.BOT_TOKEN);this.session(u);if(this.demo)this.demoActiveUntil=Date.now()+120000;await this.startAlarm();await this.market();this.settle();if(this.demo)this.seedBots();
+    if(path==='/api/state')return json(this.state(u.id));if(this.demo&&path==='/api/refill'){this.refill(u.id);return json(this.state(u.id))}if(this.demo&&path!=='/api/bet')return fail('Не найдено.',404);if(path==='/api/leaderboard')return json(this.leaderboard(u.id));if(path==='/api/tour-complete'){this.run('UPDATE users SET tutorial_seen=1 WHERE id=?',u.id);return json({ok:true})}if(path==='/api/bonus'){this.bonus(u.id);return json(this.state(u.id))}if(path==='/api/bet'){this.bet(u.id,b);return json(this.state(u.id))}if(path==='/api/invoice')return json(await this.invoice(u.id,b));return fail('Не найдено.',404)
   }catch(e){return fail(e.message,request.url.includes('/telegram/webhook')?500:400)}}
+}
+export class DemoGame extends Game{
+  constructor(ctx,env){super(ctx,env);this.demo=true;this.demoActiveUntil=0;
+    if(!this.get('SELECT id FROM users WHERE id=-1'))this.tx(()=>{for(const bot of demoBots)this.run('INSERT INTO users(id,name,username,balance) VALUES(?,?,?,0)',bot.id,bot.name,'')});
+  }
 }
 export default {async fetch(request,env,ctx){
   const url=new URL(request.url),origin=request.headers.get('origin');
   const pages=env.GITHUB_PAGES_ORIGIN||'';
   const cors=origin===pages&&url.pathname.startsWith('/api/')&&url.pathname!=='/api/admin/stats';
   if(request.method==='OPTIONS'&&cors)return new Response(null,{status:204,headers:{'access-control-allow-origin':pages,'access-control-allow-methods':'POST, OPTIONS','access-control-allow-headers':'content-type','access-control-max-age':'3600','vary':'Origin'}});
-  if(request.method==='GET'&&/^\/avatar\/[0-9a-f-]{36}$/.test(url.pathname)){
+   if(request.method==='GET'&&/^\/(?:demo\/)?avatar\/[0-9a-f-]{36}$/.test(url.pathname)){
     const cache=caches.default,cached=await cache.match(request);if(cached)return cached;
-    const response=await env.GAME.get(env.GAME.idFromName('global')).fetch(request);
+     const namespace=url.pathname.startsWith('/demo/')?env.DEMO_GAME:env.GAME;
+     const response=await namespace.get(namespace.idFromName('global')).fetch(request);
     if(response.ok)ctx.waitUntil(cache.put(request,response.clone()));return response;
   }
   if(request.method==='GET')return env.ASSETS.fetch(request);
@@ -150,7 +174,7 @@ export default {async fetch(request,env,ctx){
   else if(url.pathname==='/telegram/webhook'&&(!env.WEBHOOK_SECRET||request.headers.get('x-telegram-bot-api-secret-token')!==env.WEBHOOK_SECRET))response=fail('Запрещено.',403);
   else if(url.pathname==='/api/admin/stats'&&(!env.STATS_EXPORT_TOKEN||request.headers.get('authorization')!=='Bearer '+env.STATS_EXPORT_TOKEN))response=fail('Запрещено.',403);
   else if(url.pathname.startsWith('/api/')&&url.pathname!=='/api/admin/stats'&&origin!==url.origin&&!cors)response=fail('Запрещено.',403);
-  else response=await env.GAME.get(env.GAME.idFromName('global')).fetch(request);
+   else {const namespace=url.pathname.startsWith('/api/demo/')?env.DEMO_GAME:env.GAME;response=await namespace.get(namespace.idFromName('global')).fetch(request)}
   if(cors){response=new Response(response.body,response);response.headers.set('access-control-allow-origin',pages);response.headers.set('vary','Origin')}
   return response;
 }};
