@@ -1,4 +1,5 @@
 import {DurableObject} from 'cloudflare:workers';
+import {settleBet} from './settlement.mjs';
 const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
 const fail=(message,status=400)=>json({error:message},status);
 const enc=new TextEncoder();
@@ -16,7 +17,7 @@ async function auth(raw,token){
   const u=JSON.parse(p.get('user')||'null');if(!Number.isSafeInteger(u?.id)||u.id<=0)throw Error('Нет пользователя Telegram.');
   return {...u,start:p.get('start_param')||''};
 }
-const terms='Tinerex — виртуальные игровые монеты без вывода и обмена на деньги или призы. 50 бесплатных монет каждые 24 часа после нажатия «Забрать». Ставка от 10. Победители делят 95% банка пропорционально ставкам. При равной цене, отсутствии подтверждённых котировок или ставок на обе стороны — возврат. Покупка не гарантирует победу. По платежам обратитесь в поддержку проекта.';
+const terms='Tinerex — виртуальные игровые монеты без вывода и обмена на деньги или призы. 50 бесплатных монет каждые 24 часа после нажатия «Забрать». Ставка от 10. Победа выплачивается по коэффициенту 1,85× от суммы ставки, даже если игрок в раунде один. При равной цене или отсутствии подтверждённых котировок — возврат. Покупка не гарантирует победу. По платежам обратитесь в поддержку проекта.';
 async function telegram(env,method,data){
   const r=await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
   const result=await r.json();if(!r.ok||!result.ok)throw Error('Ошибка Telegram: '+method);return result.result;
@@ -63,10 +64,9 @@ export class Game extends DurableObject{
         const start=this.get('SELECT price FROM quotes WHERE time=?',r.start-1000),end=this.get('SELECT price FROM quotes WHERE time=?',r.finish-1000);
         if(!r.price&&now>=r.start&&start){r.price=start.price;this.run("UPDATE rounds SET price=?,status='run' WHERE id=?",r.price,r.id)}
         if(now<r.finish||(!(r.price&&end)&&now<r.finish+8000))continue;
-        const bets=this.all('SELECT * FROM bets WHERE round=?',r.id),pools=[0,0];for(const b of bets)pools[b.side]+=b.amount;
-        const refund=!r.price||!end||end.price===r.price||!pools[0]||!pools[1];
-        for(const b of bets){const win=!refund&&(end.price>r.price?0:1)===b.side;const payout=refund?b.amount:win?Number(BigInt(b.amount)*BigInt(pools[0]+pools[1])*95n/(100n*BigInt(pools[b.side]))):0;
-          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',refund?'refund':win?'win':'loss',payout,b.id);this.credit(b.uid,payout,'settlement','settle:'+b.id)}
+        const bets=this.all('SELECT * FROM bets WHERE round=?',r.id);
+        for(const b of bets){const {outcome,payout}=settleBet(b,r.price,end?.price);
+          this.run('UPDATE bets SET outcome=?,payout=? WHERE id=?',outcome,payout,b.id);this.credit(b.uid,payout,'settlement','settle:'+b.id)}
         this.run("UPDATE rounds SET status='done' WHERE id=?",r.id)
       }
       this.round();
