@@ -556,10 +556,11 @@ function renderCountdown(){
   countdownBeat=beat
 }
 function renderRoundProgress(){
-  const phase=s.phase;
-  el('roundTimerLabel').textContent=phase==='open'?'До старта':phase==='run'?'До финиша':'Сверяем';
-  const seconds=Math.max(0,Math.ceil((s.end-marketNow())/1000));
-  el('roundTimerValue').textContent=(phase==='open'||phase==='run')&&Number.isFinite(seconds)?'00:'+String(seconds).padStart(2,'0'):'—';
+  const now=marketNow(),cycle=Math.floor(now/45000)*45000,start=cycle+15000;
+  const beforeStart=now<start,end=beforeStart?start:cycle+45000;
+  el('roundTimerLabel').textContent=beforeStart?'До старта':'До финиша';
+  const seconds=Math.max(0,Math.ceil((end-now)/1000));
+  el('roundTimerValue').textContent='00:'+String(seconds).padStart(2,'0');
 }
 function render(){
   if(!el('profilePage').hidden)renderBonusTimer();
