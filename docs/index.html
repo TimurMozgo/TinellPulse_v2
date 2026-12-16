@@ -224,6 +224,10 @@ const rand=(min,max)=>min+Math.floor(Math.random()*(max-min+1));
 const key='pulse-tinerex-v1';
 const tg=window.Telegram?.WebApp;
 const online=location.protocol!=='file:';
+const snapshotId=Number(tg?.initDataUnsafe?.user?.id);
+const snapshotKey=Number.isSafeInteger(snapshotId)&&snapshotId>0?'t-pulse-last-state:'+snapshotId:null;
+let lastKnown=null;
+try{const value=snapshotKey?JSON.parse(localStorage.getItem(snapshotKey)):null;if(value&&Number.isSafeInteger(value.balance)&&value.balance>=0&&Number.isFinite(value.savedAt)&&Date.now()-value.savedAt<30*86400000&&(!value.nextBonusAt||Number.isFinite(value.nextBonusAt)))lastKnown=value}catch{}
 const avatarBase=location.hostname==='timurmozgo.github.io'?'https://t-pulse.tinerex-tinellab.workers.dev':'';
 const avatarUrl=token=>avatarBase+(demoMode?'/demo/avatar/':'/avatar/')+encodeURIComponent(token);
 let serverReady=false,serverFresh=false,serverData=null,serverSyncBusy=false,lastServerResult='',feedSignature='';
@@ -574,7 +578,8 @@ function render(){
   renderCountdown();
   el('legend').textContent=s.bet?'● Твоя ставка · '+(s.bet.side?'Вниз':'Вверх')+' · '+priceText(s.bet.price)+' · '+timeText(s.bet.placed):'';
   el('legend').style.color=s.bet?.side?'#ff8093':'#53e5b4';
-  el('balance').textContent=online&&!serverReady?'—':units(s.balance);renderFeed();el('pool').textContent=waiting?'—':units(total());
+  el('balance').textContent=online&&!serverReady?(!demoMode&&lastKnown?units(lastKnown.balance):'—'):units(s.balance);renderFeed();el('pool').textContent=waiting?'—':units(total());
+  el('balanceShop').title=online&&!serverReady&&!demoMode&&lastKnown?'Последний сохранённый баланс. Ждём сервер.':'';
   el('fill').style.width=waiting?'50%':(total()?s.pools[0]/total()*100:50)+'%';
   el('bankUp').textContent=waiting?'—':units(s.pools[0]);
   el('bankDown').textContent=waiting?'—':units(s.pools[1]);
@@ -636,13 +641,13 @@ syncChoices('stakes','amount');
 let bonusBusy=false;
 function renderBonusTimer(){
   const now=Date.now()+(serverData?serverData.now-serverData.receivedLocal:0);
-  const next=online?serverData?.nextBonusAt:s.nextBonusAt;
+  const next=online?(serverReady?serverData?.nextBonusAt:lastKnown?.nextBonusAt):s.nextBonusAt;
   const ready=(!online||serverReady)&&(!next||now>=next);
-  el('bonusTimer').hidden=ready;el('claimBonus').hidden=!ready;el('claimBonus').disabled=bonusBusy;
-  el('bonusNextLabel').textContent=ready?'Твой бонус готов':online&&!serverReady?'Открой игру в Telegram':'До следующего бонуса';
+  el('bonusTimer').hidden=ready||online&&!serverReady&&!next;el('claimBonus').hidden=!ready;el('claimBonus').disabled=bonusBusy;
+  el('bonusNextLabel').textContent=ready?'Твой бонус готов':online&&!serverReady?(next?'До бонуса · сохранённое время':'Бонус загрузится вместе с балансом'):'До следующего бонуса';
   const seconds=Math.max(0,Math.ceil(((next||now)-now)/1000));
   el('bonusTimer').textContent=[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,'0')).join(':');
-  el('dailyStatus').textContent=ready?'Нажми «Забрать», чтобы получить 50 Tinerex':'';
+  el('dailyStatus').textContent=ready?'Нажми «Забрать», чтобы получить 50 Tinerex':online&&!serverReady?'Ожидаем связь с сервером. Бонус сохранён.':'';
 }
 async function claimDaily(){
   if(bonusBusy)return;bonusBusy=true;
@@ -738,6 +743,7 @@ function applyServer(data){
   if(Boolean(data.demo)!==demoMode)return;
   if(serverData&&data.now<serverData.now)return;
   data.receivedLocal=Date.now();serverData=data;serverReady=true;serverFresh=data.fresh;
+  if(!demoMode){lastKnown={balance:data.balance,nextBonusAt:data.nextBonusAt,savedAt:Date.now()};try{if(snapshotKey)localStorage.setItem(snapshotKey,JSON.stringify(lastKnown))}catch{}}
   const before=s.phase;
   Object.assign(s,{balance:data.balance,number:data.number,displayNumber:data.displayNumber,phase:data.phase,end:data.end,start:data.start,pools:data.pools,bet:data.bet,feed:data.feed});
   if(!demoMode){el('playerName').textContent=data.user.name;el('playerHandle').textContent=data.user.username?'@'+data.user.username:'Игрок Telegram';showProfilePhoto(data.user.avatarToken,data.user.name)}
@@ -753,7 +759,7 @@ async function syncServer(){
   if(serverSyncBusy)return;
   serverSyncBusy=true;
   const requestedDemo=demoMode;
-  try{applyServer(await api('state'));if(requestedDemo===demoMode)el('notice').textContent=''}catch(e){if(requestedDemo===demoMode){serverReady=false;serverFresh=false;el('notice').textContent=e.message;render()}}
+  try{applyServer(await api('state'));if(requestedDemo===demoMode)el('notice').textContent=''}catch(e){if(requestedDemo===demoMode){serverReady=false;serverFresh=false;el('notice').textContent=e.message+(lastKnown&&!demoMode?' Показаны последние сохранённые данные.':'');render()}}
   finally{
     serverSyncBusy=false;
     const serverNow=serverData?.now+Date.now()-serverData?.receivedLocal;
