@@ -248,6 +248,7 @@ let invalid='';
 let clockCompleteUntil=0;
 const last=()=>chartHistory.at(-1);
 const marketNow=()=>chartClock?chartClock+performance.now()-chartReceivedAt:Date.now();
+const serverNow=()=>serverData?serverData.now+Date.now()-serverData.receivedLocal:Date.now();
 const fresh=()=>Boolean(last()&&marketNow()-last().time<5000&&performance.now()-chartReceivedAt<5000);
 const priceText=p=>units(p)+' USDT';
 const timeText=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'}).format;
@@ -531,7 +532,7 @@ const countdownPhases={
 };
 let countdownBeat='';
 function renderCountdown(){
-  const seconds=Math.ceil((s.end-marketNow())/1000);
+  const seconds=Math.ceil((s.end-(online?serverNow():marketNow()))/1000);
   const phase=countdownPhases[s.phase];
   const show=Boolean(phase)&&seconds>=1&&seconds<=10;
   const countdown=el('countdown');
@@ -564,7 +565,7 @@ function renderCountdown(){
   countdownBeat=beat
 }
 function renderRoundProgress(){
-  const now=marketNow(),cycle=Math.floor(now/45000)*45000,start=cycle+15000;
+  const now=online?serverNow():marketNow(),cycle=Math.floor(now/45000)*45000,start=cycle+15000;
   const beforeStart=now<start,end=beforeStart?start:cycle+45000;
   el('roundTimerLabel').textContent=beforeStart?'До старта':'До финиша';
   const seconds=Math.max(0,Math.ceil((end-now)/1000));
@@ -572,8 +573,11 @@ function renderRoundProgress(){
 }
 function render(){
   if(!el('profilePage').hidden)renderBonusTimer();
-  const open=s.phase==='open',waiting=s.phase==='wait',active=fresh();
-  el('quote').textContent=active?units(last().price):'—';
+  const now=online?serverNow():marketNow(),currentRound=Math.floor(now/45000);
+  const open=online?now%45000<15000:s.phase==='open',waiting=s.phase==='wait',active=fresh();
+  const placedThisRound=Boolean(s.bet)&&(online?s.bet.round===currentRound:true);
+  const savedQuote=online&&serverData?.quote&&serverNow()-serverData.quoteTime<5000?serverData.quote:null;
+  el('quote').textContent=active?units(last().price):savedQuote?units(savedQuote):'—';
   renderRoundProgress();
   renderCountdown();
   el('legend').textContent=s.bet?'● Твоя ставка · '+(s.bet.side?'Вниз':'Вверх')+' · '+priceText(s.bet.price)+' · '+timeText(s.bet.placed):'';
@@ -584,9 +588,9 @@ function render(){
   el('bankUp').textContent=waiting?'—':units(s.pools[0]);
   el('bankDown').textContent=waiting?'—':units(s.pools[1]);
   [0,1].forEach(i=>{
-    const preview=demoMode&&s.pools?.[0]&&s.pools?.[1] ? .95*(total()+(validAmount('amount')||1000))/(s.pools[i]+(validAmount('amount')||1000)) : null;
+    const preview=demoMode&&s.number===currentRound&&s.pools?.[0]&&s.pools?.[1] ? .95*(total()+(validAmount('amount')||1000))/(s.pools[i]+(validAmount('amount')||1000)) : null;
     el(i?'dx':'ux').textContent=demoMode?(preview?fmt(preview)+'×':'—'):'1,85×';
-    el(i?'down':'up').disabled=!open||marketNow()>=s.end||!active||!!s.bet||(online&&(!serverReady||!serverFresh))||(demoMode&&!preview);
+    el(i?'down':'up').disabled=!open||placedThisRound||(online&&!serverReady)||(!online&&(!active||marketNow()>=s.end));
   });
   el('demoRefill').hidden=!demoMode||s.balance>=1000;
   el('msg').textContent=invalid;
@@ -793,7 +797,7 @@ el('demoRefill').onclick=async()=>{
 let placing=false;
 async function placeOnline(side){
   if(placing||!serverReady)return;placing=true;
-  try{applyServer(await api('bet',{side,amount:validAmount('amount'),round:s.number}));invalid=''}catch(e){invalid=e.message}finally{placing=false;render()}
+  try{applyServer(await api('bet',{side,amount:validAmount('amount'),round:Math.floor(serverNow()/45000)}));invalid=''}catch(e){invalid=e.message}finally{placing=false;render()}
 }
 el('payStars').onclick=async()=>{
   el('payStars').disabled=true;el('payStatus').textContent='Создаём счёт…';
@@ -854,7 +858,13 @@ try{s.soundMuted=localStorage.getItem('pulse-sound-muted')==='true'}catch{}
 renderSoundSetting();
 
 showBetOutcome(false);render();loadChartHistory();streamChart();
-setInterval(()=>{advance();render()},500);
+let lastBoundarySync=0;
+setInterval(()=>{
+  if(online&&serverReady&&Math.floor(serverNow()/45000)!==s.number&&!serverSyncBusy&&Date.now()-lastBoundarySync>2000){
+    lastBoundarySync=Date.now();clearTimeout(serverSyncTimer);syncServer();
+  }
+  advance();render()
+},500);
 setInterval(()=>{if(!document.hidden&&!el('leaderPage').hidden)loadLeaderboard()},30000);
 if(online){tg?.ready();tg?.expand();syncServer()}else renderBonusTimer();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(online)syncServer();if(!el('leaderPage').hidden)loadLeaderboard();render()}});

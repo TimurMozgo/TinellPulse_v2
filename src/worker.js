@@ -31,7 +31,7 @@ async function telegram(env,method,data){
   const result=await r.json();if(!r.ok||!result.ok)throw Error('Ошибка Telegram: '+method);return result.result;
 }
 export class Game extends DurableObject{
-  constructor(ctx,env){super(ctx,env);this.db=ctx.storage.sql;this.env=env;this.marketAt=0;this.latestQuote=null;this.leaderRows=null;this.leaderAt=0;this.roundCache=null;
+  constructor(ctx,env){super(ctx,env);this.db=ctx.storage.sql;this.env=env;this.marketAt=0;this.marketPending=null;this.latestQuote=null;this.leaderRows=null;this.leaderAt=0;this.roundCache=null;
     const exists=this.db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").toArray().length>0;
     if(!exists)this.db.exec(`
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,username TEXT,balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0),bonus_at INTEGER,referrer INTEGER);
@@ -57,16 +57,18 @@ export class Game extends DurableObject{
     this.run('UPDATE users SET balance=balance+? WHERE id=?',delta,uid);
   }
   async market(){
+    if(this.marketPending)return this.marketPending;
     const now=Date.now();if(now-this.marketAt<950)return;this.marketAt=now;
-    try{
+    this.marketPending=(async()=>{try{
       const r=await fetch('https://api-gcp.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=120');
       if(!r.ok)throw Error('Binance unavailable');const rows=await r.json();
-      const closed=rows.filter(row=>Number(row[6])<now-100);
+      const observedAt=Date.now(),closed=rows.filter(row=>Number(row[6])<observedAt-100);
       const newest=closed.at(-1);if(newest)this.latestQuote={time:Number(newest[0]),price:Math.round(Number(newest[4])*100)};
       this.tx(()=>{for(const row of closed){const time=Number(row[0]);if(time%45000!==14000&&time%45000!==44000)continue;const price=Math.round(Number(row[4])*100);if(!Number.isSafeInteger(price)||price<=0||this.get('SELECT time FROM quotes WHERE time=?',time))continue;this.run('INSERT INTO quotes VALUES(?,?)',time,price)}});
-    }catch{}
+    }catch{}})();
+    try{return await this.marketPending}finally{this.marketPending=null}
   }
-  fresh(){const q=this.latestQuote;return q&&Date.now()-q.time<5000&&Date.now()-this.marketAt<5000?q:null}
+  fresh(){const q=this.latestQuote,age=q?Date.now()-q.time:Infinity;return age>=0&&age<5000?q:null}
   round(){const now=Date.now(),id=Math.floor(now/45000);this.run('INSERT OR IGNORE INTO rounds(id,start,finish) VALUES(?,?,?)',id,id*45000+15000,id*45000+45000);return this.get('SELECT * FROM rounds WHERE id=?',id)}
   settle(){
     this.tx(()=>{
@@ -123,10 +125,11 @@ export class Game extends DurableObject{
     if(!this.roundCache||this.roundCache.id!==r.id){const pools=[0,0];for(const b of this.all('SELECT side,sum(amount) amount FROM bets WHERE round=? GROUP BY side',r.id))pools[b.side]=b.amount;
       const feed=this.all('SELECT b.*,u.name,u.avatar_token FROM bets b JOIN users u ON u.id=b.uid WHERE b.round=? ORDER BY b.placed DESC LIMIT 100',r.id);this.roundCache={id:r.id,pools,feed}}
     const pools=this.roundCache.pools,feed=this.roundCache.feed.map(b=>({...b,avatarToken:b.avatar_token,avatar_token:undefined,mine:b.uid===uid,bot:b.uid<0,uid:undefined}));
-    return {demo:!!this.demo,now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},tutorialSeen:!!u.tutorial_seen,balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!this.fresh(),referrals:this.demo?[]:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:this.demo?'':`https://t.me/${this.env.BOT_USERNAME}?start=ref_${uid}`,pack:{coinsPerStar:2,enabled:!this.demo&&this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
+    const quote=this.fresh();
+    return {demo:!!this.demo,now:Date.now(),user:{name:u.name,username:u.username,avatarToken:u.avatar_token},tutorialSeen:!!u.tutorial_seen,balance:u.balance,nextBonusAt:u.bonus_at===null?null:u.bonus_at+86400000,number:r.id,displayNumber:r.id-(this.ctx.storage.kv.get('roundOffset')??0),phase:Date.now()<r.start?'open':r.price?'run':'wait',end:Date.now()<r.start?r.start:r.finish,start:r.price,pools,bet:this.get('SELECT * FROM bets WHERE uid=? AND round=? AND outcome IS NULL',uid,r.id)||null,lastResult:this.get('SELECT * FROM bets WHERE uid=? AND outcome IS NOT NULL ORDER BY placed DESC LIMIT 1',uid)||null,feed,fresh:!!quote,quote:quote?.price??null,quoteTime:quote?.time??null,referrals:this.demo?[]:this.all('SELECT name FROM users WHERE referrer=? ORDER BY id DESC',uid),invite:this.demo?'':`https://t.me/${this.env.BOT_USERNAME}?start=ref_${uid}`,pack:{coinsPerStar:2,enabled:!this.demo&&this.env.PURCHASES_ENABLED==='1'&&!!this.env.PAY_SUPPORT},support:this.env.PAY_SUPPORT||'',terms};
   }
   bonus(uid){this.tx(()=>{const u=this.get('SELECT * FROM users WHERE id=?',uid);if(u.bonus_at!==null&&Date.now()<u.bonus_at+86400000)throw Error('Бонус пока недоступен.');this.credit(uid,5000,'daily');this.run('UPDATE users SET bonus_at=? WHERE id=?',Date.now(),uid)})}
-  bet(uid,b){this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(!q||b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок закрыт или котировка устарела.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID(),placed=Date.now();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,placed);this.credit(uid,-b.amount,'bet','bet:'+id);this.run(RECORD_BET_SQL,uid,placed)});this.leaderRows=null;this.roundCache=null}
+  bet(uid,b){this.tx(()=>{const r=this.round(),u=this.get('SELECT balance FROM users WHERE id=?',uid),q=this.fresh();if(b.round!==r.id||Date.now()>=r.start)throw Error('Приём ставок на этот раунд завершён.');if(!q)throw Error('Нет свежей котировки Binance. Попробуй через секунду.');if(![0,1].includes(b.side)||!Number.isSafeInteger(b.amount)||b.amount<1000||b.amount>u.balance)throw Error('Ставка от 10 Tinerex в пределах баланса.');if(this.get('SELECT id FROM bets WHERE uid=? AND round=?',uid,r.id))throw Error('Ставка в этом раунде уже принята.');const id=crypto.randomUUID(),placed=Date.now();this.run('INSERT INTO bets(id,uid,round,amount,side,price,placed) VALUES(?,?,?,?,?,?,?)',id,uid,r.id,b.amount,b.side,q.price,placed);this.credit(uid,-b.amount,'bet','bet:'+id);this.run(RECORD_BET_SQL,uid,placed)});this.leaderRows=null;this.roundCache=null}
   refill(uid){if(!this.demo)throw Error('Не найдено.');this.tx(()=>{const u=this.get('SELECT balance FROM users WHERE id=?',uid);if(!u||u.balance>=1000)throw Error('Тестовые монеты доступны, когда баланс меньше 10.');this.credit(uid,5000-u.balance,'demo_refill')})}
   async invoice(uid,b){const quantity=b.quantity,price=Math.ceil(quantity/2);if(!Number.isSafeInteger(quantity)||quantity<1||quantity>20000)throw Error('Укажи целое количество от 1 до 20 000 монет.');if(b.acceptTerms!==true)throw Error('Подтверди условия покупки.');if(this.env.PURCHASES_ENABLED!=='1'||!this.env.PAY_SUPPORT)throw Error('Покупки пока не подключены.');
     let o=this.get('SELECT * FROM orders WHERE uid=? AND coins=? AND charge IS NULL AND checkout IS NULL AND created>? ORDER BY created DESC LIMIT 1',uid,quantity*100,Date.now()-60000);if(o){if(o.link)return {url:o.link};throw Error('Счёт создаётся, попробуй позже.')}
