@@ -799,12 +799,26 @@ async function placeOnline(side){
   if(placing||!serverReady)return;placing=true;
   try{applyServer(await api('bet',{side,amount:validAmount('amount'),round:Math.floor(serverNow()/45000)}));invalid=''}catch(e){invalid=e.message}finally{placing=false;render()}
 }
+async function confirmStarsPurchase(id,quantity){
+  for(let attempt=0;attempt<12;attempt++){
+    if(attempt)await new Promise(resolve=>setTimeout(resolve,1500));
+    try{
+      if(!(await api('purchase-status',{id})).paid)continue;
+      applyServer(await api('state'));
+      el('payStatus').textContent='Начислено +'+quantity+' Tinerex. Баланс обновлён.';
+      return;
+    }catch(e){if(attempt===11)el('payStatus').textContent='Проверить начисление пока не удалось. Открой игру ещё раз или напиши в '+(serverData?.support||'поддержку')+'.'}
+  }
+  if(!el('payStatus').textContent.startsWith('Проверить'))el('payStatus').textContent='Платёж обрабатывается. Если монеты не появятся после повторного открытия игры, напиши в '+(serverData?.support||'поддержку')+'.';
+}
 el('payStars').onclick=async()=>{
   el('payStars').disabled=true;el('payStatus').textContent='Создаём счёт…';
   try{
-    const {url}=await api('invoice',{acceptTerms:el('acceptTerms').checked,quantity:el('coinQuantity').valueAsNumber});
+    const quantity=el('coinQuantity').valueAsNumber;
+    const {url,id}=await api('invoice',{acceptTerms:el('acceptTerms').checked,quantity});
     tg.openInvoice(url,status=>{
-      el('payStatus').textContent=status==='paid'?'Оплачено. Баланс обновится после подтверждения Telegram.':status==='cancelled'?'Оплата отменена.':status==='pending'?'Ждём подтверждения оплаты.':'Оплата не завершена.';
+      el('payStatus').textContent=status==='paid'?'Проверяем начисление…':status==='cancelled'?'Оплата отменена.':status==='pending'?'Ждём подтверждения оплаты.':'Оплата не завершена.';
+      if(status==='paid'||status==='pending')void confirmStarsPurchase(id,quantity);
       updateShop();
     });
   }catch(e){el('payStatus').textContent=e.message;updateShop()}
