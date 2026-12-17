@@ -174,7 +174,13 @@ export default {async fetch(request,env,ctx){
   else if(url.pathname==='/telegram/webhook'&&(!env.WEBHOOK_SECRET||request.headers.get('x-telegram-bot-api-secret-token')!==env.WEBHOOK_SECRET))response=fail('Запрещено.',403);
   else if(url.pathname==='/api/admin/stats'&&(!env.STATS_EXPORT_TOKEN||request.headers.get('authorization')!=='Bearer '+env.STATS_EXPORT_TOKEN))response=fail('Запрещено.',403);
   else if(url.pathname.startsWith('/api/')&&url.pathname!=='/api/admin/stats'&&origin!==url.origin&&!cors)response=fail('Запрещено.',403);
-   else {const namespace=url.pathname.startsWith('/api/demo/')?env.DEMO_GAME:env.GAME;response=await namespace.get(namespace.idFromName('global')).fetch(request)}
+   else {const namespace=url.pathname.startsWith('/api/demo/')?env.DEMO_GAME:env.GAME;
+     try{response=await namespace.get(namespace.idFromName('global')).fetch(request)}
+     catch(e){console.error('Game storage unavailable',e);
+       const quota=/Exceeded allowed rows (?:read|written) in Durable Objects free tier/.test(String(e));
+       response=fail(quota?'Cloudflare временно ограничил доступ к игровой базе. Баланс и бонус не загружены; попробуй позже.':'Сервер игры временно недоступен; попробуй позже.',503);
+     }
+   }
   if(cors){response=new Response(response.body,response);response.headers.set('access-control-allow-origin',pages);response.headers.set('vary','Origin')}
   return response;
 }};
